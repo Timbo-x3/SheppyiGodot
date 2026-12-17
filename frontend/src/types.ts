@@ -36,6 +36,11 @@ export interface DayCount {
   count: number;
 }
 
+export interface PushResponse {
+  git: GitInfo;
+  message: string;
+}
+
 export interface GitInfo {
   is_repo: boolean;
   branch: string | null;

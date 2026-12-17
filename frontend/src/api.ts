@@ -1,6 +1,7 @@
 import type {
   GitInfo,
   ProjectsResponse,
+  PushResponse,
   SettingsResponse,
 } from './types';
 
@@ -45,5 +46,10 @@ export const api = {
     request<GitInfo>(`/api/projects/${encodeURIComponent(project)}/git/remote`, {
       method: 'POST',
       body: JSON.stringify({ url }),
+    }),
+
+  pushGit: (project: string) =>
+    request<PushResponse>(`/api/projects/${encodeURIComponent(project)}/git/push`, {
+      method: 'POST',
     }),
 };

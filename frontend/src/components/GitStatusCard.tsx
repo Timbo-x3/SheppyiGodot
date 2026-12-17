@@ -15,6 +15,7 @@ import {
   Typography,
 } from '@mui/material';
 import AccountTreeIcon from '@mui/icons-material/AccountTree';
+import CloudUploadIcon from '@mui/icons-material/CloudUpload';
 import RefreshIcon from '@mui/icons-material/Refresh';
 import { api } from '../api';
 import type { GitInfo } from '../types';
@@ -85,6 +86,21 @@ export function GitStatusCard({ git, projectName, onGitUpdate, onNotify }: Props
     );
   };
 
+  const push = () => {
+    if (!projectName) return;
+    setBusy(true);
+    api
+      .pushGit(projectName)
+      .then((res) => {
+        onGitUpdate(res.git);
+        onNotify(res.message);
+      })
+      .catch((e) => onNotify(e instanceof Error ? e.message : 'Push failed'))
+      .finally(() => setBusy(false));
+  };
+
+  const canPush = git.total_commits !== null && git.total_commits > 0;
+
   if (!git.is_repo) {
     return (
       <Paper sx={{ p: 2.5, height: '100%' }}>
@@ -109,6 +125,26 @@ export function GitStatusCard({ git, projectName, onGitUpdate, onNotify }: Props
         <Typography variant="h6" sx={{ flex: 1 }}>
           Repository
         </Typography>
+        <Tooltip
+          title={
+            canPush
+              ? 'Push to GitHub — the private repo is created on the first push'
+              : 'Commit something first'
+          }
+        >
+          <span>
+            <Button
+              size="small"
+              variant="outlined"
+              startIcon={<CloudUploadIcon />}
+              disabled={busy || !canPush}
+              onClick={push}
+              sx={{ mr: 1 }}
+            >
+              Push
+            </Button>
+          </span>
+        </Tooltip>
         <Tooltip title="Refresh git status">
           <span>
             <IconButton onClick={refresh} disabled={busy}>
@@ -145,6 +181,17 @@ export function GitStatusCard({ git, projectName, onGitUpdate, onNotify }: Props
           />
         )}
       </Stack>
+
+      {!git.has_remote && (
+        <Typography
+          variant="caption"
+          color="text.secondary"
+          sx={{ display: 'block', mb: 1 }}
+        >
+          The first push creates a private GitHub repo named “{projectName}”
+          and links it as origin.
+        </Typography>
+      )}
 
       <Divider sx={{ mb: 1 }} />
 

@@ -58,6 +58,12 @@ pub struct RemoteIn {
     pub url: String,
 }
 
+#[derive(Serialize)]
+pub struct PushOut {
+    pub git: GitInfo,
+    pub message: String,
+}
+
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/health", get(health))
@@ -66,6 +72,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/projects/{name}/git", get(get_git_info))
         .route("/projects/{name}/git/init", post(post_init_git))
         .route("/projects/{name}/git/remote", post(post_set_remote))
+        .route("/projects/{name}/git/push", post(post_push_git))
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -80,15 +87,31 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 fn current_folder(state: &AppState) -> Option<PathBuf> {
-    state.db.get(KEY_PROJECT_FOLDER).map(PathBuf::from)
+    state
+        .db
+        .get(KEY_PROJECT_FOLDER)
+        .map(|s| strip_verbatim(PathBuf::from(&s)))
 }
 
-/// Sensible first-run default: `<parent of this repo>/Godot/Projects`.
+/// `Path::canonicalize` yields `\\?\`-prefixed paths on Windows; the
+/// verbatim form is valid but ugly in the UI and the database.
+fn strip_verbatim(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy().into_owned();
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if !rest.starts_with(r"UNC\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p
+}
+
+/// Sensible first-run defaults, in order: `<parent>/Projects` and
+/// `<parent>/Godot/Projects` relative to this repo.
 fn default_folder(state: &AppState) -> Option<PathBuf> {
-    state
-        .repo_root
-        .parent()
-        .map(|p| p.join("Godot").join("Projects"))
+    let parent = state.repo_root.parent()?;
+    [parent.join("Projects"), parent.join("Godot").join("Projects")]
+        .into_iter()
+        .find(|p| p.is_dir())
 }
 
 async fn get_settings(State(state): State<Arc<AppState>>) -> ApiResult<SettingsOut> {
@@ -135,7 +158,7 @@ async fn put_settings(
         PathBuf::from(raw)
     };
 
-    let canon = expanded.canonicalize().unwrap_or(expanded);
+    let canon = strip_verbatim(expanded.canonicalize().unwrap_or(expanded));
     if !canon.is_dir() {
         return Err(ApiError {
             error: format!("Not a directory: {}", canon.display()),
@@ -294,4 +317,16 @@ async fn post_set_remote(
     }
     git::set_remote(&path, &url).await.map_err(|e| ApiError { error: e })?;
     Ok(Json(git::info(&path).await))
+}
+
+async fn post_push_git(
+    State(state): State<Arc<AppState>>,
+    AxPath(name): AxPath<String>,
+) -> ApiResult<PushOut> {
+    let path = resolve_project(&state, &name)?;
+    let (git_info, message) = git::push(&path).await.map_err(|e| ApiError { error: e })?;
+    Ok(Json(PushOut {
+        git: git_info,
+        message,
+    }))
 }

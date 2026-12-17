@@ -4,8 +4,13 @@ import {
   Box,
   Button,
   Container,
+  Drawer,
   FormControl,
   IconButton,
+  List,
+  ListItemButton,
+  ListItemIcon,
+  ListItemText,
   MenuItem,
   Paper,
   Select,
@@ -15,6 +20,7 @@ import {
 } from '@mui/material';
 import SettingsIcon from '@mui/icons-material/Settings';
 import DashboardIcon from '@mui/icons-material/Dashboard';
+import AccountTreeIcon from '@mui/icons-material/AccountTree';
 import { api } from './api';
 import type { GitInfo, ProjectInfo } from './types';
 import { DashboardPage } from './pages/DashboardPage';
@@ -23,6 +29,14 @@ import { SettingsPage } from './pages/SettingsPage';
 type View = 'dashboard' | 'settings';
 
 const SELECTED_KEY = 'sheppyi.selectedProject';
+const DRAWER_WIDTH = 232;
+
+/** Sidebar navigation. Add future pages here. */
+const PAGES = [
+  { id: 'git', label: 'Git', icon: AccountTreeIcon },
+] as const;
+
+type PageId = (typeof PAGES)[number]['id'];
 
 export default function App() {
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
@@ -32,6 +46,7 @@ export default function App() {
   const [gitInfo, setGitInfo] = useState<GitInfo | null>(null);
   const [gitLoading, setGitLoading] = useState(false);
   const [view, setView] = useState<View>('dashboard');
+  const [page, setPage] = useState<PageId>('git');
   const [snack, setSnack] = useState<string | null>(null);
 
   const refreshProjects = useCallback(async () => {
@@ -148,28 +163,76 @@ export default function App() {
         </Toolbar>
       </AppBar>
 
-      <Container maxWidth="lg" sx={{ py: 3 }}>
-        {view === 'settings' ? (
-          <SettingsPage
-            initialFolder={folder}
-            folderExists={folderExists}
-            onSaved={(newFolder) => {
-              setFolder(newFolder);
-              refreshProjects();
-            }}
-          />
-        ) : !selected ? (
-          <EmptyState onOpenSettings={() => setView('settings')} />
-        ) : (
-          <DashboardPage
-            project={currentProject}
-            git={gitInfo}
-            loading={gitLoading}
-            onGitUpdate={setGitInfo}
-            onNotify={setSnack}
-          />
-        )}
-      </Container>
+      <Box sx={{ display: 'flex', minHeight: 'calc(100vh - 64px)' }}>
+        <Drawer
+          variant="permanent"
+          open
+          sx={{
+            width: DRAWER_WIDTH,
+            flexShrink: 0,
+            display: { xs: 'none', sm: 'block' },
+            '& .MuiDrawer-paper': {
+              width: DRAWER_WIDTH,
+              boxSizing: 'border-box',
+              // Keep the panel inside the flex row below the app bar
+              // instead of the default fixed overlay.
+              position: 'relative',
+              height: '100%',
+              borderRight: '1px solid',
+              borderColor: 'divider',
+              backgroundImage: 'none',
+              bgcolor: 'background.paper',
+            },
+          }}
+        >
+          <List sx={{ py: 1 }}>
+            {PAGES.map((p) => (
+              <ListItemButton
+                key={p.id}
+                selected={view === 'dashboard' && page === p.id}
+                onClick={() => {
+                  setPage(p.id);
+                  setView('dashboard');
+                }}
+                sx={{ mx: 1, my: 0.25, borderRadius: 1.5 }}
+              >
+                <ListItemIcon sx={{ minWidth: 40 }}>
+                  <p.icon fontSize="small" />
+                </ListItemIcon>
+                <ListItemText
+                  primary={p.label}
+                  primaryTypographyProps={{ fontSize: 14 }}
+                />
+              </ListItemButton>
+            ))}
+          </List>
+        </Drawer>
+
+        <Box component="main" sx={{ flex: 1, minWidth: 0 }}>
+          <Container maxWidth="lg" sx={{ py: 3 }}>
+            {view === 'settings' ? (
+              <SettingsPage
+                initialFolder={folder}
+                folderExists={folderExists}
+                onSaved={(newFolder) => {
+                  setFolder(newFolder);
+                  refreshProjects();
+                }}
+              />
+            ) : !selected ? (
+              <EmptyState onOpenSettings={() => setView('settings')} />
+            ) : page === 'git' ? (
+              <DashboardPage
+                project={currentProject}
+                git={gitInfo}
+                loading={gitLoading}
+                onGitUpdate={setGitInfo}
+                onNotify={setSnack}
+              />
+            ) : null}
+          </Container>
+        </Box>
+      </Box>
 
       <Snackbar
         open={snack !== null}

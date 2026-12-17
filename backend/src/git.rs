@@ -287,10 +287,35 @@ pub async fn info(project: &Path) -> GitInfo {
     gi
 }
 
-/// `git init` inside the project directory.
+/// `git init` inside the project directory; seeds a Godot `.gitignore`
+/// when the project does not have one yet.
 pub async fn init(project: &Path) -> Result<String, String> {
-    run_git(project, &["init"]).await
+    let out = run_git(project, &["init"]).await?;
+    let gitignore = project.join(".gitignore");
+    if !gitignore.exists() {
+        std::fs::write(&gitignore, GODOT_GITIGNORE).map_err(|e| e.to_string())?;
+    }
+    Ok(out)
 }
+
+const GODOT_GITIGNORE: &str = "\
+# Godot 4+ specific ignores
+.godot/
+/android/
+
+# Godot-specific ignores
+.import/
+export.cfg
+export_credentials.cfg
+
+# Imported translations (automatically generated from CSV files)
+*.translation
+
+# Mono-specific ignores
+.mono/
+data_*/
+mono_crash.*.json
+";
 
 /// Add (or update) the `origin` remote.
 pub async fn set_remote(project: &Path, url: &str) -> Result<(), String> {
@@ -302,4 +327,181 @@ pub async fn set_remote(project: &Path, url: &str) -> Result<(), String> {
             .await
             .map(|_| ()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// GitHub integration: credentials via git credential fill, REST via curl.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct GithubCred {
+    user: String,
+    token: String,
+}
+
+static CRED: std::sync::Mutex<Option<GithubCred>> = std::sync::Mutex::new(None);
+
+/// Reads (and caches) the GitHub username/token from Git Credential Manager.
+async fn github_credentials() -> Result<GithubCred, String> {
+    if let Some(cred) = CRED.lock().unwrap().clone() {
+        return Ok(cred);
+    }
+
+    let mut child = Command::new("git")
+        .args(["credential", "fill"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "credential fill: no stdin".to_string())?;
+        stdin
+            .write_all(b"protocol=https\nhost=github.com\n\n")
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let out = child.wait_with_output().await.map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+
+    let mut user = String::new();
+    let mut token = String::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("username=") {
+            user = v.to_string();
+        }
+        if let Some(v) = line.strip_prefix("password=") {
+            token = v.to_string();
+        }
+    }
+    if token.is_empty() {
+        return Err("No GitHub credentials found via `git credential fill`.".into());
+    }
+
+    let cred = GithubCred { user, token };
+    *CRED.lock().unwrap() = Some(cred.clone());
+    Ok(cred)
+}
+
+/// Minimal GitHub REST call; returns (http status, body).
+async fn gh_curl(method: &str, path: &str, body: Option<&str>) -> Result<(u16, String), String> {
+    let cred = github_credentials().await?;
+    let url = format!("https://api.github.com{path}");
+
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "-X",
+        method,
+        "-H",
+        &format!("Authorization: Bearer {}", cred.token),
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "User-Agent: SheppyiGodot",
+        "-w",
+        "\n%{http_code}",
+    ]);
+    if let Some(b) = body {
+        cmd.args(["-d", b]);
+    }
+    cmd.arg(&url);
+
+    let out = cmd.output().await.map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let (code_str, body_text) = match text.rfind('\n') {
+        Some(idx) => (&text[idx + 1..], &text[..idx]),
+        None => ("0", text.as_str()),
+    };
+    let code: u16 = code_str.trim().parse().unwrap_or(0);
+    if code == 0 {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok((code, body_text.to_string()))
+}
+
+fn clone_url_from(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    value.get("clone_url")?.as_str().map(str::to_string)
+}
+
+/// Ensures a (private) GitHub repo named `name` exists under the
+/// authenticated user and returns its clone URL.
+async fn ensure_github_repo(name: &str, private: bool) -> Result<String, String> {
+    let cred = github_credentials().await?;
+    let (code, body) =
+        gh_curl("GET", &format!("/repos/{}/{}", cred.user, name), None).await?;
+    if code == 200 {
+        return clone_url_from(&body)
+            .ok_or_else(|| "GitHub response without clone_url".to_string());
+    }
+    if code != 404 {
+        return Err(format!("GitHub API check failed (HTTP {code})"));
+    }
+
+    let payload = serde_json::json!({
+        "name": name,
+        "private": private,
+        "description": "Godot project managed via the SheppyiGodot hub",
+    })
+    .to_string();
+    let (code, body) = gh_curl("POST", "/user/repos", Some(&payload)).await?;
+    if code != 201 {
+        let snippet: String = body.chars().take(200).collect();
+        return Err(format!("GitHub repo creation failed (HTTP {code}): {snippet}"));
+    }
+    clone_url_from(&body).ok_or_else(|| "GitHub response without clone_url".to_string())
+}
+
+/// Pushes the current branch to `origin`. On the first push (no remote yet)
+/// a private GitHub repo named after the project folder is created first.
+pub async fn push(project: &Path) -> Result<(GitInfo, String), String> {
+    let branch = try_git(project, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .await
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "main".to_string());
+
+    let has_origin = run_git(project, &["remote", "get-url", "origin"]).await.is_ok();
+    let mut parts: Vec<String> = Vec::new();
+    if !has_origin {
+        let name = project
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| "Project folder has no name.".to_string())?;
+        let url = ensure_github_repo(&name, true).await?;
+        parts.push(format!("created private repo {url}"));
+        run_git(project, &["remote", "add", "origin", &url]).await?;
+    }
+
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(project)
+        .args(["push", "-u", "origin", &branch])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let push_line = stderr
+        .lines()
+        .find(|l| {
+            l.contains("->") || l.contains("up-to-date") || l.contains("new branch")
+        })
+        .map(str::trim)
+        .unwrap_or("");
+    if !push_line.is_empty() {
+        parts.push(push_line.to_string());
+    }
+    if parts.is_empty() {
+        parts.push(format!("pushed to origin/{branch}"));
+    }
+
+    Ok((info(project).await, parts.join(" · ")))
 }
